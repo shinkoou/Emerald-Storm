@@ -1,0 +1,70 @@
+From: Emerald-Storm contributors
+Subject: [PATCH] maxwell3d: handle InvalidateTextureDataCache methods
+
+EXPERIMENTAL - not yet validated on device.
+
+The Maxwell 3D engine exposes two methods games use to tell the GPU
+that texture data changed and cached copies must be dropped:
+
+  - 0x3DD InvalidateTextureDataCache       (with wait-for-idle)
+  - 0x4A2 InvalidateTextureDataCacheNoWfi  (no wait-for-idle)
+
+(Method numbers per deko3d's engine_3d.def, the same reference the
+upstream register map already cites.)
+
+Upstream Strato/Skyline declares neither register and has no handler,
+so the methods fall through to the default case and are silently
+ignored. Dynamic 2D content (HUD, subtitles, menus) is rewritten into
+a glyph/UI atlas every frame and then sampled; ignoring the
+invalidation lets the sampler keep reading a stale host copy, which
+matches the long-standing flickering/missing text symptom (3D content,
+uploaded once and mostly static, is unaffected).
+
+This is the minimal, safe first step, mirroring the existing
+invalidateSamplerCacheAll / invalidateTextureHeaderCacheAll handlers:
+submit pending GPU work so prior writes (render target, blit, DMA)
+complete and become visible before subsequent sampling. It does not
+yet force a host texture-cache re-upload per address range; that is a
+follow-up once aliasing in TextureManager::FindOrCreate is
+instrumented and confirmed on device.
+
+No code copied from yuzu (GPL-3.0-or-later); only the hardware
+register semantics are referenced. Modified files are MPL-2.0
+upstream files.
+
+How to test: build, run a title with dynamic 2D text (e.g. Naruto
+Storm 4 menus/subtitles/HUD), compare flicker and FPS with and
+without this patch, one build at a time.
+---
+ app/src/main/cpp/skyline/soc/gm20b/engines/maxwell_3d.h   | 2 ++
+ app/src/main/cpp/skyline/soc/gm20b/engines/maxwell_3d.cpp | 9 +++++++++
+ 2 files changed, 11 insertions(+)
+
+diff --git a/app/src/main/cpp/skyline/soc/gm20b/engines/maxwell_3d.h b/app/src/main/cpp/skyline/soc/gm20b/engines/maxwell_3d.h
+--- a/app/src/main/cpp/skyline/soc/gm20b/engines/maxwell_3d.h
++++ b/app/src/main/cpp/skyline/soc/gm20b/engines/maxwell_3d.h
+@@ -187,2 +187,4 @@
+             Register<0x483, u32> invalidateSamplerCacheAll;
+             Register<0x484, u32> invalidateTextureHeaderCacheAll;
++            Register<0x3DD, u32> invalidateTextureDataCache; //!< Drops cached texture data; games emit this after updating dynamic textures (e.g. UI/glyph atlases)
++            Register<0x4A2, u32> invalidateTextureDataCacheNoWfi; //!< Same as above without the implicit wait-for-idle
+diff --git a/app/src/main/cpp/skyline/soc/gm20b/engines/maxwell_3d.cpp b/app/src/main/cpp/skyline/soc/gm20b/engines/maxwell_3d.cpp
+--- a/app/src/main/cpp/skyline/soc/gm20b/engines/maxwell_3d.cpp
++++ b/app/src/main/cpp/skyline/soc/gm20b/engines/maxwell_3d.cpp
+@@ -438,6 +438,15 @@
+             ENGINE_CASE(invalidateSamplerCacheAll, {
+                 channelCtx.executor.Submit();
+             })
+             ENGINE_CASE(invalidateTextureHeaderCacheAll, {
+                 channelCtx.executor.Submit();
+             })
++            ENGINE_CASE(invalidateTextureDataCache, {
++                // The game updated texture data (typically a dynamic UI/glyph
++                // atlas) and asks for cached copies to be dropped. Submit
++                // pending work so those writes complete and are visible to
++                // later sampling instead of reading a stale host copy.
++                channelCtx.executor.Submit();
++            })
++            ENGINE_CASE(invalidateTextureDataCacheNoWfi, {
++                channelCtx.executor.Submit();
++            })

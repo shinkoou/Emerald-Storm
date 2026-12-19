@@ -1,0 +1,108 @@
+name: Build Emerald-Storm
+
+# CI legível e auditável:
+#   1. checkout deste repositório (patches + docs)
+#   2. checkout do upstream Strato no commit pinado (ver UPSTREAM.md)
+#   3. aplica patches/*.patch em ordem, um por um, falhando se algum não aplicar
+#   4. builda o APK com o Gradle do upstream e publica APK + SHA-256
+# Sem payloads opacos, sem base64, sem ZIP de fontes.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'patches/**'
+      - '.github/workflows/build.yml'
+      - 'UPSTREAM.md'
+  push:
+    branches: [ main ]
+    paths:
+      - 'patches/**'
+      - '.github/workflows/build.yml'
+      - 'UPSTREAM.md'
+
+env:
+  UPSTREAM_REPO: strato-emu/strato
+  UPSTREAM_COMMIT: ae1566a48285816a87e81d4aeb40bd2f4e56e60b
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout Emerald-Storm (patches)
+        uses: actions/checkout@v4
+        with:
+          path: emerald-storm
+
+      - name: Checkout upstream Strato (commit pinado)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_COMMIT }}
+          path: upstream
+          # O upstream depende de ~19 submodules (fmt, boost, sirit,
+          # shader-compiler etc.); sem eles o CMake/Gradle falha.
+          # Espelha o workflow oficial do Strato.
+          submodules: recursive
+
+      - name: Aplicar patches em ordem
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          patches=(../emerald-storm/patches/*.patch)
+          if [ ${#patches[@]} -eq 0 ]; then
+            echo "Nenhum patch para aplicar."
+          fi
+          for patch in "${patches[@]}"; do
+            echo "=== Aplicando: $patch ==="
+            git apply --check "$patch"
+            git apply "$patch"
+          done
+          echo "=== Arquivos alterados pelos patches ==="
+          git diff --stat
+
+      - name: Install Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+
+      - name: Install Ninja Build
+        # Espelha o workflow oficial do Strato: o CMake do upstream
+        # espera o ninja acessível também via symlink na raiz.
+        working-directory: upstream
+        run: |
+          sudo apt-get install -y ninja-build
+          ln -s /usr/bin/ninja .
+
+      - name: Build APK (Gradle do upstream)
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          # Flavor "mainline" + build type "release", como no CI oficial
+          # do Strato (assembleRelease genérico não é a task usada lá).
+          ./gradlew --no-daemon --stacktrace assembleMainlineRelease
+
+      - name: Preparar artefato + SHA-256
+        run: |
+          set -euo pipefail
+          mkdir -p artifact
+          find upstream/app/build/outputs/apk -name '*.apk' -exec cp -v {} artifact/ \;
+          cd artifact
+          sha256sum *.apk | tee SHA256SUMS.txt
+          ls -la
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: EmeraldStorm-${{ github.run_number }}
+          path: artifact/
+          if-no-files-found: error

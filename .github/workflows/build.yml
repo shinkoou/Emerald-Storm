@@ -41,6 +41,10 @@ jobs:
           repository: ${{ env.UPSTREAM_REPO }}
           ref: ${{ env.UPSTREAM_COMMIT }}
           path: upstream
+          # O upstream depende de ~19 submodules (fmt, boost, sirit,
+          # shader-compiler etc.); sem eles o CMake/Gradle falha.
+          # Espelha o workflow oficial do Strato.
+          submodules: recursive
 
       - name: Aplicar patches em ordem
         working-directory: upstream
@@ -70,12 +74,22 @@ jobs:
         with:
           packages: 'platform-tools'
 
+      - name: Install Ninja Build
+        # Espelha o workflow oficial do Strato: o CMake do upstream
+        # espera o ninja acessível também via symlink na raiz.
+        working-directory: upstream
+        run: |
+          sudo apt-get install -y ninja-build
+          ln -s /usr/bin/ninja .
+
       - name: Build APK (Gradle do upstream)
         working-directory: upstream
         run: |
           set -euo pipefail
           chmod +x ./gradlew
-          ./gradlew assembleRelease --stacktrace
+          # Flavor "mainline" + build type "release", como no CI oficial
+          # do Strato (assembleRelease genérico não é a task usada lá).
+          ./gradlew --no-daemon --stacktrace assembleMainlineRelease
 
       - name: Preparar artefato + SHA-256
         run: |
